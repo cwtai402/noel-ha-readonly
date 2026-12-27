@@ -1,5 +1,5 @@
 name: NOEL – bufor (tylko odczyt)
-version: "0.1.0"
+version: "0.1.1"
 slug: noel_bridge
 description: Odczyt temperatur i wilgotności z portalu NOEL przez MQTT, bez sterowania
 url: https://github.com/cwtai402/noel-ha-readonly

@@ -8,7 +8,8 @@ import re
 import signal
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 HOST = "noel.mybero.com"
@@ -56,7 +57,7 @@ def parse_value(text, unit):
 def parse_reading(raw, fields):
     values = {key: parse_value(raw.get(reg), unit) for key,(reg,name,unit,dc) in fields.items()}
     if any(values[key] is None for key in REQUIRED):
-        raise ReadError("Nie ma kompletu trzech temperatur bufora")
+        raise ReadError("Brak wartości w rejestrach: "+", ".join(key for key in REQUIRED if values[key] is None))
     return values
 
 def device_key(label: str) -> str:
@@ -67,15 +68,21 @@ def device_key(label: str) -> str:
 
 def allowed_url(value):
     url = urlsplit(value)
-    return url.scheme == "https" and url.netloc == HOST
+    return (url.scheme == "https" and url.hostname == HOST and
+            url.username is None and url.password is None and url.port in (None, 443))
 
 def supervisor_mqtt():
     token = os.environ.get("SUPERVISOR_TOKEN")
     if not token:
         raise ReadError("Brak dostępu do usługi MQTT Supervisor")
     req = Request("http://supervisor/services/mqtt", headers={"Authorization": "Bearer " + token})
-    with urlopen(req, timeout=10) as r:
-        result = json.load(r)
+    try:
+        with urlopen(req, timeout=10) as r:
+            result = json.load(r)
+    except HTTPError as exc:
+        raise ReadError(f"Supervisor MQTT: HTTP {exc.code}") from None
+    except (URLError, TimeoutError, ValueError):
+        raise ReadError("Supervisor MQTT: brak odpowiedzi lub nieprawidłowy format.") from None
     data = result.get("data", result)
     if not isinstance(data, dict) or not data.get("host") or not data.get("port"):
         raise ReadError("Brak usługi MQTT. Uruchom Mosquitto broker.")
@@ -104,7 +111,8 @@ class Portal:
         self.fields=fields
         self.device=None
         self.last_login=0.0
-        self.context=browser.new_context(ignore_https_errors=False,accept_downloads=False,service_workers="block")
+        self.context=browser.new_context(ignore_https_errors=False,accept_downloads=False,service_workers="block",
+                                         viewport={"width":1440,"height":900}, locale="pl-PL")
         # No cross-origin browser requests. Same-origin portal resources and login only from visible UI.
         self.context.route("**/*", lambda route: route.continue_() if allowed_url(route.request.url) else route.abort())
 
@@ -118,31 +126,40 @@ class Portal:
         form=page.locator("form.form-signin")
         form.wait_for(state="visible",timeout=12000)
         action=form.get_attribute("action")
-        if action != BASE+"login":
+        if not action or urljoin(page.url,action) != BASE+"login":
             raise AuthError("Nieoczekiwany formularz logowania; przerwano.")
         form.locator("#login").fill(self.opts["noel_login"])
         form.locator("#password").fill(self.opts["noel_password"])
+        LOG.info("NOEL: otwarto formularz, wysyłam jedno żądanie logowania.")
         form.locator("button[name=do_login]").click()
         # Do not attempt another password if the login fails.
         try:
-            page.locator("#selected_dev").wait_for(state="visible",timeout=18000)
+            page.locator("#selected_dev").wait_for(state="visible",timeout=45000)
         except Exception:
-            raise AuthError("Logowanie niepotwierdzone. Sprawdź konto obserwatora.") from None
+            if form.is_visible():
+                raise AuthError("Po próbie nadal widoczny formularz logowania; sprawdź login/hasło.") from None
+            raise AuthError("Portal nie udostępnił panelu w ciągu 45 sekund; sprawdź dostęp obserwatora.") from None
         if not allowed_url(page.url):
             raise AuthError("Nieoczekiwane przekierowanie po logowaniu.")
+        LOG.info("NOEL: logowanie potwierdzone.")
 
     def read(self):
         page=self.context.new_page()
-        page.set_default_timeout(12000)
+        page.set_default_timeout(18000)
+        stage="nawigacja"
         try:
             response=page.goto(BASE,wait_until="domcontentloaded",timeout=25000)
             if response and response.status >= 400:
-                raise ReadError("Portal zwrócił błąd HTTP")
+                raise ReadError(f"Portal zwrócił HTTP {response.status}")
             if not allowed_url(page.url):
                 raise ReadError("Nieoczekiwany adres portalu")
+            stage="oczekiwanie na login lub panel"
+            page.locator("form.form-signin, #selected_dev").first.wait_for(state="visible",timeout=35000)
             if page.locator("form.form-signin").is_visible():
+                stage="logowanie"
                 self.authenticate(page)
             # Guard against the portal selecting another device after login.
+            stage="wybór zbiornika"
             selected=page.locator("#selected_dev")
             selected.wait_for(state="visible",timeout=18000)
             did=device_key(selected.inner_text())
@@ -150,18 +167,27 @@ class Portal:
             if expected and did != expected:
                 raise ReadError("Wybrano inny zbiornik; sprawdź konfigurację.")
             self.device=did
+            LOG.info("NOEL: rozpoznano wybrany zbiornik; oczekuję na czujniki.")
             # The dashboard is populated asynchronously; do not treat absent values as zero.
             all_ids=[f[0] for f in self.fields.values()]
             required=[self.fields[key][0] for key in REQUIRED]
+            stage="pobieranie czujników"
             page.wait_for_function(
                 """ids=>ids.every(id=>{const el=document.getElementById(id);
                 return el && el.getClientRects().length && /[+-]?\\d+(?:[.,]\\d+)?\\s*°C/.test(el.innerText);})""",
-                arg=required,timeout=25000)
+                arg=required,timeout=45000)
             raw=page.evaluate(
                 """ids=>Object.fromEntries(ids.map(id=>{const el=document.getElementById(id);
                 return [id,el&&el.getClientRects().length?el.innerText:null]}))""",
                 all_ids)
-            return did,parse_reading(raw,self.fields)
+            values=parse_reading(raw,self.fields)
+            LOG.info("NOEL: odczytano %s/%s sensorów.",sum(v is not None for v in values.values()),len(self.fields))
+            return did,values
+        except ReadError:
+            raise
+        except Exception as exc:
+            # Never log exception message (may include credential fields or private URL).
+            raise ReadError(f"NOEL: etap {stage}; błąd {type(exc).__name__}.") from None
         finally:
             page.close()
 
@@ -224,27 +250,38 @@ def run():
     poll=max(60,min(900,int(opts.get("poll_seconds",120))))
     fields=sensor_fields(int(opts.get("room1_register",85)),int(opts.get("room2_register",86)))
     pub=None
+    LOG.info("NOEL Bridge 0.1.1: start odczytu, interwał %s s.",poll)
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True)
         portal=Portal(browser,opts,fields)
         try:
             while not STOP.is_set():
+                stage="portal NOEL"
                 try:
                     did,values=portal.read()
                     node="noel_"+hashlib.sha256(did.encode()).hexdigest()[:16]
                     if pub is None:
-                        pub=Publisher(supervisor_mqtt(),node,fields,poll)
+                        stage="usługa MQTT Supervisor"
+                        settings=supervisor_mqtt()
+                        LOG.info("MQTT: znaleziono usługę brokera.")
+                        stage="połączenie z brokerem"
+                        pub=Publisher(settings,node,fields,poll)
+                        LOG.info("MQTT: połączenie potwierdzone.")
+                    stage="publikowanie sensorów MQTT"
                     pub.refresh(values)
                     LOG.info("Odczyt potwierdzony: %s/%s wartości. Czas odczytu portalu, nie czas próbki urządzenia.",
                              sum(v is not None for v in values.values()),len(fields))
-                except AuthError:
+                except AuthError as exc:
                     if pub: pub.offline()
-                    LOG.error("Logowanie NOEL niepotwierdzone. Sprawdź konto i uruchom ponownie aplikację. Bez ponawiania hasła.")
+                    LOG.error("NOEL: %s Uruchom ponownie po sprawdzeniu konta (bez kolejnej próby hasła).",exc)
                     STOP.wait()
                     break
-                except Exception:
+                except ReadError as exc:
                     if pub: pub.offline()
-                    LOG.warning("Nie udało się potwierdzić danych NOEL lub wysłać MQTT. Wartości niedostępne; ponowienie później.")
+                    LOG.warning("%s: %s; ponowienie za %s s.",stage,exc,poll)
+                except Exception as exc:
+                    if pub: pub.offline()
+                    LOG.warning("Etap %s: błąd %s; ponowienie za %s s.",stage,type(exc).__name__,poll)
                 STOP.wait(poll)
         finally:
             if pub: pub.close()
