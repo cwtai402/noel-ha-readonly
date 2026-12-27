@@ -1,4 +1,4 @@
-# NOEL – bufor (tylko odczyt) v0.1.0
+# NOEL – bufor (tylko odczyt) v0.1.2
 
 Nieoficjalna aplikacja dla Home Assistant OS. Odczytuje widoczny schemat portalu https://noel.mybero.com we własnej przeglądarce działającej w osobnym kontenerze HA. Nie jest potrzebny ChatGPT, lokalne hasło centralki ani udostępnianie HA przez Internet. Nie zmienia temperatur zadanych, ustawień grzałki ani pomp. Nie ma przycisków, przełączników ani tematów poleceń MQTT.
 
@@ -20,3 +20,14 @@ Nieoficjalna aplikacja dla Home Assistant OS. Odczytuje widoczny schemat portalu
 - Wersja pilotażowa. Sprawdzono nazwy i jednostki czujników na działającym portalu i testy parsera. Nie potwierdzono jeszcze budowy kontenera na HA OS ani połączenia aplikacji z żywym kontem przez HA. W razie problemu wyłącz aplikację i zgłoś błąd po usunięciu z logów informacji prywatnych. Nie udostępniaj hasła.
 
 Dokumentacja: [aplikacje HA](https://contributors.home-assistant.io/apps/guides/repository/), [MQTT discovery](https://www.home-assistant.io/integrations/mqtt/), [usługi Supervisor](https://contributors.home-assistant.io/apps/supervisor-api/services/).
+
+## Gdy Supervisor MQTT zwraca HTTP 400
+
+Sprawdź, czy Mosquitto i integracja MQTT w HA są uruchomione. Jeżeli Supervisor nie udostępnia parametrów brokera, od wersji 0.1.2 dostępne jest ręczne połączenie:
+
+- mqtt_host: core-mosquitto (oficjalna aplikacja Mosquitto) lub lokalny adres IP brokera używanego przez integrację MQTT HA.
+- mqtt_port: 1883 (lub skonfigurowany port brokera).
+- mqtt_username / mqtt_password: osobne lokalne konto MQTT. Utwórz użytkownika w HA bez praw administratora lub użyj już istniejącego konta MQTT. Nie używaj konta NOEL ani zastrzeżonych nazw homeassistant/addons.
+- mqtt_tls: false dla wewnętrznego portu 1883; true tylko gdy broker ma skonfigurowany TLS i poprawny zaufany certyfikat.
+
+Zapisz konfigurację i uruchom ponownie wyłącznie aplikację NOEL. Nie musisz zmieniać ustawień istniejącego brokera ani restartować całego HA. Nie przesyłaj hasła w logach. Aby wrócić do automatycznego wykrycia z Supervisor, wyczyść mqtt_host.

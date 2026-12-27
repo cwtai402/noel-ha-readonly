@@ -1,5 +1,5 @@
 name: NOEL – bufor (tylko odczyt)
-version: "0.1.1"
+version: "0.1.2"
 slug: noel_bridge
 description: Odczyt temperatur i wilgotności z portalu NOEL przez MQTT, bez sterowania
 url: https://github.com/cwtai402/noel-ha-readonly
@@ -12,7 +12,7 @@ init: true
 stage: experimental
 timeout: 30
 services:
-  - mqtt:need
+  - mqtt:want
 options:
   noel_login: ""
   noel_password: ""
@@ -20,6 +20,11 @@ options:
   poll_seconds: 120
   room1_register: 85
   room2_register: 86
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
+  mqtt_tls: false
 schema:
   noel_login: str
   noel_password: password
@@ -27,3 +32,8 @@ schema:
   poll_seconds: int(60,900)
   room1_register: int(1,9999)
   room2_register: int(1,9999)
+  mqtt_host: str?
+  mqtt_port: int(1,65535)
+  mqtt_username: str?
+  mqtt_password: password?
+  mqtt_tls: bool

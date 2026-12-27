@@ -1,6 +1,7 @@
 """Read-only NOEL portal to Home Assistant MQTT, with no control entities."""
 from __future__ import annotations
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -80,13 +81,37 @@ def supervisor_mqtt():
         with urlopen(req, timeout=10) as r:
             result = json.load(r)
     except HTTPError as exc:
-        raise ReadError(f"Supervisor MQTT: HTTP {exc.code}") from None
+        raise ReadError(f"Supervisor MQTT: HTTP {exc.code}. W razie braku rejestracji ustaw mqtt_host, mqtt_username i mqtt_password.") from None
     except (URLError, TimeoutError, ValueError):
         raise ReadError("Supervisor MQTT: brak odpowiedzi lub nieprawidłowy format.") from None
     data = result.get("data", result)
     if not isinstance(data, dict) or not data.get("host") or not data.get("port"):
         raise ReadError("Brak usługi MQTT. Uruchom Mosquitto broker.")
     return data
+
+def mqtt_settings(options):
+    """Use Supervisor service unless an explicitly configured local broker is selected."""
+    host = str(options.get("mqtt_host") or "").strip()
+    if not host:
+        return supervisor_mqtt()
+    # Do not silently use an unrelated or public broker with home telemetry.
+    try:
+        addr = ipaddress.ip_address(host)
+        if not (addr.is_private or addr.is_loopback):
+            raise ReadError("MQTT: adres musi należeć do sieci lokalnej.")
+    except ValueError:
+        if not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.local)?", host):
+            raise ReadError("MQTT: wpisz nazwę lokalną brokera lub prywatny adres IP, bez http://.")
+    username = str(options.get("mqtt_username") or "")
+    password = str(options.get("mqtt_password") or "")
+    if not username or not password:
+        raise ReadError("MQTT: przy ręcznym połączeniu wpisz login i hasło brokera.")
+    port = int(options.get("mqtt_port",1883))
+    if not 1 <= port <= 65535:
+        raise ReadError("MQTT: nieprawidłowy port.")
+    LOG.info("MQTT: korzystam z ręcznie skonfigurowanego brokera lokalnego.")
+    return {"host":host,"port":port,"username":username,"password":password,
+            "ssl":bool(options.get("mqtt_tls",False))}
 
 def discovery_config(node, key, field, poll):
     _reg, name, unit, device_class = field
@@ -204,7 +229,13 @@ class Publisher:
         if settings.get("ssl"):
             self.client.tls_set()
         self.connected=threading.Event()
-        self.client.on_connect=lambda c,u,f,r,p: self.connected.set() if not r.is_failure else self.connected.clear()
+        def on_connect(c,u,f,r,p):
+            if not r.is_failure:
+                self.connected.set()
+            else:
+                self.connected.clear()
+                LOG.warning("MQTT: broker odmówił połączenia (kod %s).",r.value)
+        self.client.on_connect=on_connect
         self.client.on_disconnect=lambda c,u,f,r,p: self.connected.clear()
         self.client.will_set(f"{self.base}/availability","offline",qos=1,retain=True)
         self.client.connect(settings["host"],int(settings["port"]),keepalive=30)
@@ -250,7 +281,7 @@ def run():
     poll=max(60,min(900,int(opts.get("poll_seconds",120))))
     fields=sensor_fields(int(opts.get("room1_register",85)),int(opts.get("room2_register",86)))
     pub=None
-    LOG.info("NOEL Bridge 0.1.1: start odczytu, interwał %s s.",poll)
+    LOG.info("NOEL Bridge 0.1.2: start odczytu, interwał %s s.",poll)
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True)
         portal=Portal(browser,opts,fields)
@@ -261,9 +292,9 @@ def run():
                     did,values=portal.read()
                     node="noel_"+hashlib.sha256(did.encode()).hexdigest()[:16]
                     if pub is None:
-                        stage="usługa MQTT Supervisor"
-                        settings=supervisor_mqtt()
-                        LOG.info("MQTT: znaleziono usługę brokera.")
+                        stage="konfiguracja MQTT"
+                        settings=mqtt_settings(opts)
+                        LOG.info("MQTT: adres i dane dostępne.")
                         stage="połączenie z brokerem"
                         pub=Publisher(settings,node,fields,poll)
                         LOG.info("MQTT: połączenie potwierdzone.")
